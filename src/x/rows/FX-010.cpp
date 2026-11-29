@@ -825,11 +825,82 @@ static bool has_lightning_bolts(uint8_t* prog) {
     return false;
 }
 
+// Native trail operators keep a ring of XYZ/W points. Inserting a point overwrites
+// the oldest slot, so an offset-based blend can join unrelated ends of the trail.
+enum class TrailKind { none, tail2, tail3 };
+
+struct ParticleTrail {
+    TrailKind kind;
+    uint32_t state;
+};
+
+static ParticleTrail particle_trail(const uint8_t* def, uint32_t hlen) {
+    const uint16_t count = *(const uint16_t*)(def + 0x26);
+    for (unsigned i = 0; i < count && i < 64; ++i) {
+        const uint8_t* op = def + 0x28 + i * 0x10;
+        const uint8_t* desc = *(const uint8_t* const*)op;
+        if (!desc) continue;
+        const uint8_t* update = *(const uint8_t* const*)(desc + 8);
+        if (!update) continue;
+        const uint32_t step = rt_to_gva_exe(update);
+        TrailKind kind;
+        uint32_t min_size;
+        if (step == 0x74E490) {
+            kind = TrailKind::tail2;   // pppKeShpTail2
+            min_size = 0x10;
+        } else if (step == 0x7502C0) {
+            kind = TrailKind::tail3;   // pppKeShpTail3
+            min_size = 0x1FC;
+        } else {
+            continue;
+        }
+        const uint8_t* params = *(const uint8_t* const*)(op + 0xC);
+        if (!params || hlen < 0xA0 + min_size) continue;
+        const uint32_t offset = *(const uint32_t*)params;
+        if ((offset & 3) == 0 && offset <= hlen - 0xA0 - min_size)
+            return {kind, 0xA0 + offset};
+    }
+    return {};
+}
+
+static bool draw_trail_head(uint8_t* part, const PSnap& s, uint32_t points, uint32_t cursor,
+                            unsigned count, float t) {
+    const unsigned cur = s.cur[cursor], prev = s.prev[cursor];
+    if (!count || cur >= count || prev >= count || part[cursor] != cur ||
+        (cur + 1) % count != prev || EX_MAXW - g_ex_nw < 3) return false;
+    const uint32_t dst = points + cur * 0x10;
+    const uint32_t src = points + prev * 0x10;
+    if (g_ex_skipw[dst / 4] || g_ex_skipw[dst / 4 + 1] || g_ex_skipw[dst / 4 + 2]) return false;
+    // The trail renderer takes its first vertex from the current head. Move
+    // only that vertex from the previous head, including across ring wrap.
+    if (memcmp(part + dst, s.cur + dst, 3 * sizeof(float)) != 0) return false;
+    float xyz[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        const float a = ((const float*)(s.prev + src))[i];
+        const float b = ((const float*)(s.cur + dst))[i];
+        if (!(fabsf(a) <= 1e6f && fabsf(b) <= 1e6f)) return false;
+        xyz[i] = a + t * (b - a);
+    }
+    if (memcmp(part + dst, xyz, sizeof(xyz)) == 0) return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint32_t o = dst + i * 4;
+        g_ex_rec[g_ex_nw] = part;
+        g_ex_off[g_ex_nw] = o;
+        g_ex_val[g_ex_nw++] = *(uint32_t*)(part + o);
+        *(float*)(part + o) = xyz[i];
+    }
+    InterlockedIncrement(&g_ip_heads);
+    return true;
+}
+
+
 static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_prog: not a field slot (battle, MAG-006)
     g_ex_nw = 0;
     int pi = prog_index(prog);
     if (!any_prog && (pi < g_ex_lo || pi > g_ex_hi)) return;
     const bool hold_bolt_words = any_prog && has_lightning_bolts(prog);
+    const uint8_t* last_def = nullptr;
+    ParticleTrail trail{};
     __try {
         for_particles(prog, [&](uint8_t* part, uint32_t len, uint8_t* def) {
             uint32_t hlen = (uint32_t)*(int*)(def + 0x20) & ~3u;
@@ -842,9 +913,30 @@ static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_p
             // history ring overwrites its oldest point with the newest, and the blend drew that point mid-way).
             if (e->nprev2 != g_fx_n - 2 || *(int32_t*)(e->prev + 0xC) <= *(int32_t*)(e->prev2 + 0xC)) return;
             DefRate* drate = def_rate(def, false);
+            if (def != last_def) {
+                last_def = def;
+                trail = any_prog ? ParticleTrail{} : particle_trail(def, hlen);
+            }
+            uint32_t trail_end = trail.state;
             bool any = false;
+            // Keep native ring metadata, packed colors and the historical points
+            // intact while drawing. The only moving piece is the head.
+            if (trail.kind == TrailKind::tail3) {
+                trail_end = trail.state + 0x1FC;
+                any = draw_trail_head(part, *e, trail.state + 0x30, trail.state + 0x1F8, 28, t);
+            } else if (trail.kind == TrailKind::tail2) {
+                const uint32_t points = trail.state + 0x10;
+                const unsigned count = e->cur[trail.state];
+                trail_end = points;
+                if (count <= (hlen - points) / 0x10) {
+                    trail_end += count * 0x10;
+                    if (part[trail.state] == count && e->prev[trail.state] == count)
+                        any = draw_trail_head(part, *e, points, trail.state + 1, count, t);
+                }
+            }
             for (uint32_t o = 0x10; o < hlen && g_ex_nw < EX_MAXW; o += 4) {
                 if (hold_bolt_words && o >= 0xE0 && o < 0x110) continue;
+                if (o >= trail.state && o < trail_end) continue;
                 if (*(uint32_t*)(e->prev + o) == *(uint32_t*)(e->cur + o)) continue;
                 if (*(uint32_t*)(part + o) != *(uint32_t*)(e->cur + o)) continue;
                 if (o / 4 < 0x800 && g_ex_skipw[o / 4]) continue;
@@ -893,7 +985,7 @@ static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_p
                     // 0x10 apart, toward lower offsets; older points stay put). A slot untouched last tick that is
                     // written now, next to a slot written last tick and frozen now, is the new head: draw it growing
                     // out of the previous head at this pass's t, so the trail extends smoothly with its particle.
-                    if (jump && *(uint32_t*)(e->prev2 + o) == *(uint32_t*)(e->prev + o)) {
+                    if (trail.kind == TrailKind::none && jump && *(uint32_t*)(e->prev2 + o) == *(uint32_t*)(e->prev + o)) {
                         static const int k_stride[] = {0x10, -0x10, 0xC, -0xC, 0x14, -0x14, 0x18, -0x18, 0x20, -0x20};
                         int hn = -1;
                         for (int si = 0; si < 10 && hn < 0; si++) {
