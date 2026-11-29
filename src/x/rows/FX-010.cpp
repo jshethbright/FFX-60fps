@@ -806,10 +806,30 @@ static LONG g_ip_rej = 0, g_ip_heads = 0, g_ip_packed = 0;
 // back at the next (U 28/11/2026: back-and-forth at 30 Hz, gone with it off).
 static int  g_ip_bigrel = 0; static int g_ip_live = 0;
 
+// Battle programs using the native bolt operators regenerate some render state on each tick.
+// Blending words +0xE0 through +0x10C in these programs produced full-screen flashes on
+// intermediate passes. Hold that range across their groups and still blend the other words.
+static bool has_lightning_bolts(uint8_t* prog) {
+    __try {
+        const int group_count = *(int*)(prog + 0x18);
+        const uint8_t* groups = *(const uint8_t**)(prog + 0x3C);
+        for (int g = 0; groups && g < group_count && g < 64; g++) {
+            const uint8_t* def = *(const uint8_t**)(groups + g * 0x10);
+            if (!def || *(uint16_t*)(def + 0x26) != 5) continue;
+            // A group's operators start at +0x28, with a descriptor pointer in each entry.
+            const char* const* op = *(const char* const**)(def + 0x28);
+            if (op && *op && (strcmp(*op, "pppKeThRes16") == 0 || strcmp(*op, "pppKeThRes32") == 0))
+                return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+
 static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_prog: not a field slot (battle, MAG-006)
     g_ex_nw = 0;
     int pi = prog_index(prog);
     if (!any_prog && (pi < g_ex_lo || pi > g_ex_hi)) return;
+    const bool hold_bolt_words = any_prog && has_lightning_bolts(prog);
     __try {
         for_particles(prog, [&](uint8_t* part, uint32_t len, uint8_t* def) {
             uint32_t hlen = (uint32_t)*(int*)(def + 0x20) & ~3u;
@@ -824,6 +844,7 @@ static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_p
             DefRate* drate = def_rate(def, false);
             bool any = false;
             for (uint32_t o = 0x10; o < hlen && g_ex_nw < EX_MAXW; o += 4) {
+                if (hold_bolt_words && o >= 0xE0 && o < 0x110) continue;
                 if (*(uint32_t*)(e->prev + o) == *(uint32_t*)(e->cur + o)) continue;
                 if (*(uint32_t*)(part + o) != *(uint32_t*)(e->cur + o)) continue;
                 if (o / 4 < 0x800 && g_ex_skipw[o / 4]) continue;
