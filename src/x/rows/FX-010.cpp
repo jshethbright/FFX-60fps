@@ -834,7 +834,26 @@ struct ParticleTrail {
     uint32_t state;
 };
 
-static ParticleTrail particle_trail(const uint8_t* def, uint32_t hlen) {
+static constexpr uint32_t k_tail2_step = 0x74E490, k_tail3_step = 0x7502C0;
+
+static uint32_t trail_update_gva(const uint8_t* update, bool battle) {
+    const uint32_t gva = rt_to_gva_exe(update);
+    const uint8_t* base = exe_base();
+    if (!battle || (update >= base && update < base + exe_size())) return gva;
+
+    // Spell DLLs can expose the same operators through a tail jump into the
+    // engine service table. Verify the wrapper and its actual engine target.
+    const uint32_t slot = *(const uint32_t*)(update + 10);
+    if ((slot != 0x254 && slot != 0x260) ||
+        !sig_match(update, "55 8B EC A1 ?? ?? ?? ?? 8B 80 ?? 02 00 00 5D FF E0")) return gva;
+    const uint8_t* table_ptr = read_abs(update + 4);
+    const uint8_t* table = table_ptr ? read_abs(table_ptr) : nullptr;
+    const uint8_t* target = table ? read_abs(table + slot) : nullptr;
+    const uint32_t expected = slot == 0x254 ? k_tail2_step : k_tail3_step;
+    return target && rt_to_gva_exe(target) == expected ? expected : gva;
+}
+
+static ParticleTrail particle_trail(const uint8_t* def, uint32_t hlen, bool battle) {
     const uint16_t count = *(const uint16_t*)(def + 0x26);
     for (unsigned i = 0; i < count && i < 64; ++i) {
         const uint8_t* op = def + 0x28 + i * 0x10;
@@ -842,13 +861,13 @@ static ParticleTrail particle_trail(const uint8_t* def, uint32_t hlen) {
         if (!desc) continue;
         const uint8_t* update = *(const uint8_t* const*)(desc + 8);
         if (!update) continue;
-        const uint32_t step = rt_to_gva_exe(update);
+        const uint32_t step = trail_update_gva(update, battle);
         TrailKind kind;
         uint32_t min_size;
-        if (step == 0x74E490) {
+        if (step == k_tail2_step) {
             kind = TrailKind::tail2;   // pppKeShpTail2
             min_size = 0x10;
-        } else if (step == 0x7502C0) {
+        } else if (step == k_tail3_step) {
             kind = TrailKind::tail3;   // pppKeShpTail3
             min_size = 0x1FC;
         } else {
@@ -864,12 +883,14 @@ static ParticleTrail particle_trail(const uint8_t* def, uint32_t hlen) {
 }
 
 static bool draw_trail_head(uint8_t* part, const PSnap& s, uint32_t points, uint32_t cursor,
-                            unsigned count, float t) {
+                            unsigned count, float t, bool hold_bolt_words) {
     const unsigned cur = s.cur[cursor], prev = s.prev[cursor];
     if (!count || cur >= count || prev >= count || part[cursor] != cur ||
         (cur + 1) % count != prev || EX_MAXW - g_ex_nw < 3) return false;
     const uint32_t dst = points + cur * 0x10;
     const uint32_t src = points + prev * 0x10;
+    // A program can contain both lightning bolts and ordinary trail groups.
+    if (hold_bolt_words && dst < 0x110 && dst + 3 * sizeof(float) > 0xE0) return false;
     if (g_ex_skipw[dst / 4] || g_ex_skipw[dst / 4 + 1] || g_ex_skipw[dst / 4 + 2]) return false;
     // The trail renderer takes its first vertex from the current head. Move
     // only that vertex from the previous head, including across ring wrap.
@@ -915,7 +936,7 @@ static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_p
             DefRate* drate = def_rate(def, false);
             if (def != last_def) {
                 last_def = def;
-                trail = any_prog ? ParticleTrail{} : particle_trail(def, hlen);
+                trail = particle_trail(def, hlen, any_prog);
             }
             uint32_t trail_end = trail.state;
             bool any = false;
@@ -923,7 +944,7 @@ static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_p
             // intact while drawing. The only moving piece is the head.
             if (trail.kind == TrailKind::tail3) {
                 trail_end = trail.state + 0x1FC;
-                any = draw_trail_head(part, *e, trail.state + 0x30, trail.state + 0x1F8, 28, t);
+                any = draw_trail_head(part, *e, trail.state + 0x30, trail.state + 0x1F8, 28, t, hold_bolt_words);
             } else if (trail.kind == TrailKind::tail2) {
                 const uint32_t points = trail.state + 0x10;
                 const unsigned count = e->cur[trail.state];
@@ -931,7 +952,7 @@ static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_p
                 if (count <= (hlen - points) / 0x10) {
                     trail_end += count * 0x10;
                     if (part[trail.state] == count && e->prev[trail.state] == count)
-                        any = draw_trail_head(part, *e, points, trail.state + 1, count, t);
+                        any = draw_trail_head(part, *e, points, trail.state + 1, count, t, hold_bolt_words);
                 }
             }
             for (uint32_t o = 0x10; o < hlen && g_ex_nw < EX_MAXW; o += 4) {
