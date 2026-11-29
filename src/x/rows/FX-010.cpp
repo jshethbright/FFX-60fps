@@ -1067,6 +1067,29 @@ static void ex_restore() {
 }
 
 static int g_field_depth = 0;                    // > 0 inside a field step: MAG-006's blending stays out
+// The screen filter submits and advances its UV scroll even during skip-render.
+// Let its program draw in the logic pass, once, as it does on render-only passes.
+static bool has_screen_filter(const void* prog) {
+    static constexpr uint32_t draw_filter_gva = 0x757280; // pppDrawFilter
+    __try {
+        auto* record = static_cast<const uint8_t*>(prog);
+        const int count = *(const int*)(record + 0x18);
+        const uint8_t* groups = *(const uint8_t* const*)(record + 0x3C);
+        for (int g = 0; groups && g < count && g < 64; ++g) {
+            const uint8_t* def = *(const uint8_t* const*)(groups + g * 0x10);
+            if (!def) continue;
+            const uint16_t ops = *(const uint16_t*)(def + 0x26);
+            for (unsigned i = 0; i < ops && i < 64; ++i) {
+                const uint8_t* desc = *(const uint8_t* const*)(def + 0x28 + i * 0x10);
+                if (!desc) continue;
+                const uint8_t* draw = *(const uint8_t* const*)(desc + 0xC);
+                if (draw && rt_to_gva_exe(draw) == draw_filter_gva) return true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+
 static int __cdecl h_fp_step_inner(void* prog, uint32_t flags) {
     if (row_FX010.on && !g_disabled && pacing_kind() == INV_BUILD && prog_selected(prog)) {
         if (*(int32_t*)((uint8_t*)prog + 8) == 0 && *(int32_t*)((uint8_t*)prog + 0xC) == 0) {
@@ -1122,7 +1145,7 @@ static int __cdecl h_fp_step_inner(void* prog, uint32_t flags) {
     g_defer_prog = defer ? prog : nullptr;
     g_rs_prog = prog; g_rs_mode = 0;
     bool interp = g_interp && g_psnap && row_FX010.on && !g_disabled && pacing_active() && pacing_kind() != INV_BUILD &&
-                  g_skip_render && *g_skip_render == 0 && prog_selected(prog);
+                  g_skip_render && *g_skip_render == 0 && prog_selected(prog) && !has_screen_filter(prog);
     if (interp) *g_skip_render = 1;                          // advance without drawing (engine backlog mode)
     int r = g_tramp(prog, flags);
     if (interp) *g_skip_render = 0;
