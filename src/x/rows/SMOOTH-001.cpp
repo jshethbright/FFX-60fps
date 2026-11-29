@@ -273,9 +273,16 @@ static void on_call(int vp) {
         // Still the matrix we wrote for an earlier viewport this pass: writing again would save it as g_orig,
         // and pre()'s restore would hand it back as if the game had built it (same guard as the logic path).
         if (g_written && memcmp(g_view, g_out, 64) == 0) return;
-        g_draw_cut = ui001_frame_capture_pending() || h.prev_cut || source_changed;
-        if (g_draw_cut) return;
+        const bool capture = ui001_frame_capture_pending();
+        g_draw_cut = capture || source_changed || h.prev_cut;
+        if (capture || source_changed) return;
         if (tag == 1 && vp == 1) return;                      // special commit paths (MsCommitCameraFovAspect)
+        if (h.prev_cut) {
+            // Native finalize can already see the next view on these passes.
+            // The actors are held at tick k, so draw the cut's camera and FOV from tick k too.
+            draw_between(vp, tag, h.prev, h.prev, h.prevfov, h.prevfov, 1.0f);
+            return;
+        }
         // Native finalize can build a view ahead of tick k on a render-only pass.
         // Use the saved pair through t == 1 so the next logic frame cannot move backward.
         if (!h.last_valid) { g_skip_hist++; return; }
