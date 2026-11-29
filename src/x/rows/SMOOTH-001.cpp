@@ -244,7 +244,9 @@ static bool draw_between(int vp, int tag, const float* a, const float* b, const 
         }
     }
     float out[16];
-    if (t >= 1.0f) memcpy(out, b, sizeof(out));
+    // A fixed camera must retain the native matrix exactly. Inverting and
+    // rebuilding it introduces rounding and can re-commit the field lighting.
+    if (t >= 1.0f || memcmp(a, b, sizeof(out)) == 0) memcpy(out, b, sizeof(out));
     else if (!smooth_interp_view(a, b, t, SMOOTH_CUT_DIST, out)) { InterlockedIncrement(&g_st.interp_cut); return false; }
     if (fov_mid) {
         for (int i = 0; i < 3; i++) *(float*)((uint8_t*)blk + k_fovoff[i]) = mid[i];
