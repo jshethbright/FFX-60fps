@@ -4,7 +4,7 @@
 // invocations to catch up. At 60 Hz render-only invocations consume entries too, so the scene's logic falls behind
 // the voice (U 17/10/2026: cutscene before Yunalesca, voice out of sync and never back, also reported by other
 // users without turbo).
-// Fix: hold stock 30 Hz pacing while the SyncData mode flag DAT_012fb8a0 is 1 (CLK-013=1; CLK-013-HOLD=0 only logs).
+// Fix: force the native 30 Hz divider while the SyncData mode flag DAT_012fb8a0 is 1 (CLK-013=1; CLK-013-HOLD=0 only logs).
 // Default on again (21/10/2026, user: lips out of sync with the voice in a cutscene); was off 17/10-21/10.
 // CLK-013-DIAG=1 logs the entries fetched per invocation kind every 120 invocations while the mode is on.
 // Details: docs/fps60/rows/CLK-013.md
@@ -15,7 +15,7 @@ static const float* g_target = nullptr;       // DAT_012fb8a4 (ms)
 static const float* g_elapsed = nullptr;      // DAT_012fb8a8 (ms)
 static void (__cdecl* g_fetch_tramp)() = nullptr;
 static bool  g_active = false, g_holding = false;
-static int   g_hold = 1;                      // CLK-013-HOLD: 0 = log only (the scene stays at 60 Hz)
+static int   g_hold = 1;                      // CLK-013-HOLD: 0 = log only (the scene keeps its usual pacing)
 static int   g_diag = 0;
 static LONG  g_fetch[4], g_inv[4], g_n = 0;
 
@@ -28,17 +28,18 @@ static void release_hold() {
     g_active = false;
     if (!g_holding) return;
     g_holding = false;
-    pacing_hold_stock("CLK-013 (SyncData scene)", false);
+    pacing_force_30(false);
 }
 
-static void pre() {
+void clk013_before_pacing() {
+    if (!row_CLK013.on) return;
     bool on = *g_mode == 1;
     if (on == g_active) return;
     g_active = on;
     log_line("CLK-013: SyncData timeline %s (target %.0f ms, elapsed %.0f ms)", on ? "starts" : "ends", *g_target, *g_elapsed);
     if (!g_hold || on == g_holding) return;
     g_holding = on;
-    pacing_hold_stock("CLK-013 (SyncData scene)", on);
+    pacing_force_30(on);
 }
 
 static void post() {
@@ -71,12 +72,12 @@ static bool install() {
     g_hold = config_row("CLK-013-HOLD", 1);
     if (!hook_entry("CLK-013 Sg_FetchSyncEntry", f, (void*)&h_fetch, (void**)&g_fetch_tramp)) return false;
     log_line("  CLK-013: Sg_FetchSyncEntry gva=0x%08X (expected 0x00821D60), mode gva=0x%08X (0x012FB8A0); %s; diag=%d",
-             rt_to_gva_exe(f), rt_to_gva_exe(mode), g_hold ? "stock pacing while a SyncData scene runs" : "log only (HOLD=0)", g_diag);
+             rt_to_gva_exe(f), rt_to_gva_exe(mode), g_hold ? "native 30 Hz while a SyncData scene runs" : "log only (HOLD=0)", g_diag);
     return true;
 }
 
 Row row_CLK013 = {
     "CLK-013",
-    "hold stock pacing while a SyncData (wall-clock synced) cutscene runs (voice sync)",
-    1, install, pre, post, 0, release_hold
+    "force native 30 Hz during SyncData (wall-clock synced) cutscenes",
+    1, install, nullptr, post, 0, release_hold
 };

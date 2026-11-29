@@ -60,10 +60,8 @@ Everything above 60 needs two things:
   through its swap chain, so with V-Sync on it cannot draw faster than the monitor refreshes however short the
   frame period is.
 - **A PC that can hold the rate.** Game speed is tied to how many frames the mod draws per logic tick, so a PC
-  that draws 150 fps while the mod paces for 240 would run the game slow. `PERF-002` watches the frame times and
-  steps the rate down one 30 fps notch at a time (240 -> 210 -> 180 ... -> 60 -> original 30) until it finds one
-  the machine holds, retrying the rate you asked for later with a doubling back-off. Every step is logged, so
-  `fps=240` on a machine that tops out around 200 simply settles at 180 on its own.
+  that draws 150 fps while the mod paces for 240 would run the game slow. Set `PERF-002=1` under `[rows]`
+  to enable automatic 30 fps step-downs and retries. The default keeps your selected target.
 
 How it works: the game's own frame limiter keeps a schedule whose period is `frame_divider x 1/59.94 s`. The mod
 holds the divider at 1 and `RATE-001` rewrites that one constant to `1/(N x 29.97)`, so the host loop runs N

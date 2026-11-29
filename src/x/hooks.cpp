@@ -38,6 +38,7 @@ extern "C" void __cdecl fp_pre() {
         hooks_install_divider_on_game_thread();
         cap(CAP_PRE_OUTER);
         where_set(W_PACING_PRE, 0xFF);
+        clk013_before_pacing();
         pacing_pre();
         cap(CAP_PRE_PACED);
         where_set(W_ROLLBACK_PRE, 0xFF);

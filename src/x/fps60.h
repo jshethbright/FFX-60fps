@@ -149,6 +149,8 @@ struct Row {
 };
 extern Row row_MAG008;                           // rows/MAG-008.cpp
 extern Row row_MAG006;                           // rows/MAG-006.cpp
+void clk013_before_pacing();                    // select native 30 before the frame is classified
+void pacing_force_30(bool hold);                // CLK-013: force native divider 2 while a timeline runs
 extern Row row_CLK013;                           // rows/CLK-013.cpp (stock pacing in SyncData cutscenes)
 extern Row row_W2A002;                           // rows/W2A-002.cpp
 extern Row row_CLK002;                           // rows/CLK-002.cpp

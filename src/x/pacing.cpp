@@ -8,6 +8,8 @@
 
 static uint32_t g_wanted = 0;        // last divider value the GAME asked for
 static bool     g_wanted_known = false;
+static bool     g_force_30 = false; // SyncData can request divider 1; hold the native divider 2
+static bool     g_was_forced_30 = false;
 static int      g_hold = 0;          // number of rows currently holding stock pacing
 static int      g_force_div = 0;     // > 0: a logic tick every g_force_div invocations (game speed booster)
 static bool     g_active = false;    // alternation applied this invocation
@@ -53,6 +55,8 @@ void pacing_hold_stock(const char* who, bool hold) {
     PLOG("pacing: %s %s stock pacing (holders now %d)", who, hold ? "holds" : "releases", g_hold);
 }
 
+void pacing_force_30(bool hold) { g_force_30 = hold; }
+
 // The game speed booster asks for a logic tick every `every` invocations instead of every N, so its 2x / 4x
 // stay 2x / 4x at every frame rate (BOOST-001). 0 = off.
 void pacing_force_div(int every) { g_force_div = every > 0 ? every : 0; }
@@ -69,8 +73,9 @@ bool pacing_divider_request(uint32_t req) {
     uint32_t prev = g_wanted;
     g_wanted = req;
     g_wanted_known = true;
-    bool swallow = g_cfg.pacing && g_hold == 0 && req >= 2;
-    if (req != prev) PLOG("pacing: game asks divider %u (was %u) -> %s", req, prev, swallow ? "swallowed, held at 1" : "passed");
+    bool swallow = g_force_30 || (g_cfg.pacing && g_hold == 0 && req >= 2);
+    if (req != prev) PLOG("pacing: game asks divider %u (was %u) -> %s", req, prev,
+                          g_force_30 ? "held at 2 (SyncData)" : (swallow ? "held at 1" : "passed"));
     return swallow;
 }
 
@@ -82,18 +87,23 @@ void pacing_pre() {
         log_line("pacing: initial game divider %u", g_wanted);
     }
 
-    bool want_active = g_cfg.pacing && g_divider_hooked && g_hold == 0 && g_wanted_known && g_wanted >= 2;
+    const bool force_30 = g_force_30 && g_divider_hooked;
+    const bool want_active = !force_30 && g_cfg.pacing && g_divider_hooked && g_hold == 0 && g_wanted_known && g_wanted >= 2;
 
     // The host limiter follows the pacing state, so the loop never runs at the mod's rate with stock pacing.
     rate001_limiter(want_active);
 
     if (!want_active) {
-        if (g_was_active) {                          // leaving the mod's pacing: give the game back its pacing
-            set_divider(g_wanted ? g_wanted : 2);
-            set_exec(1);
+        if (force_30 || g_was_forced_30 || g_was_active) {
+            const uint32_t divider = force_30 ? 2 : (g_wanted ? g_wanted : 2);
+            const bool changed = g_was_active || force_30 != g_was_forced_30;
+            if (changed || *g_divider != divider) set_divider(divider);
+            if (changed || *g_exec_byte != 1) set_exec(1);
             g_pass = 0;
-            PLOG("pacing: stock (divider -> %u, exec -> 1) at inv %llu", g_wanted, g_inv);
+            if (changed)
+                PLOG("pacing: stock (divider -> %u, exec -> 1) at inv %llu", divider, g_inv);
         }
+        g_was_forced_30 = force_30;
         g_active = g_was_active = false;
         g_kind = INV_STOCK;
         g_count[INV_STOCK]++;
@@ -102,6 +112,7 @@ void pacing_pre() {
 
     // The logic period: N from rate.cpp, or the booster's shorter one. A rate change restarts it, so a period
     // is never half counted at the old length.
+    g_was_forced_30 = false;
     int n = rate_mult();
     int period = g_force_div > 0 ? g_force_div : n;
     if (period < 1) period = 1;
@@ -152,12 +163,12 @@ void pacing_pre() {
 // Dev hot reload: the game gets its own divider, exec and frame limiter back before this copy goes passive.
 void pacing_shutdown() {
     rate001_limiter(false);
-    if (g_was_active) {
+    if (g_was_active || g_was_forced_30) {
         set_divider(g_wanted ? g_wanted : 2);
         set_exec(1);
         log_line("pacing: shutdown, divider -> %u, exec -> 1", g_wanted ? g_wanted : 2);
     }
-    g_active = g_was_active = false;
+    g_active = g_was_active = g_was_forced_30 = false;
     g_kind = INV_STOCK;
 }
 

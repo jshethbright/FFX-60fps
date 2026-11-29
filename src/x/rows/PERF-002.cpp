@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// PERF-002 (default on): step down when the PC cannot hold the frame rate the player asked for. Game logic
+// PERF-002 (optional): step down when the PC cannot hold the frame rate the player asked for. Game logic
 // advances once per logic tick, and at divider 1 the backlog re-run only starts at >= 33 ms per frame
 // (re/MAINLOOP.md section 5), so a PC that draws 45 fps while the mod paces for 60 runs the game at 0.75x
 // speed. Dropping to the highest 30 fps notch at or below the measured rate (240 -> 120 for a PC that draws 141;
@@ -197,5 +197,5 @@ static void stop() { hold(false); }
 Row row_PERF002 = {
     "PERF-002",
     "step down one 30 fps notch (right game speed) when the PC cannot hold the rate; retries with back-off",
-    1, install, pre, nullptr, 0, stop
+    0, install, pre, nullptr, 0, stop
 };
