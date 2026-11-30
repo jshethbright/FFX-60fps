@@ -23,6 +23,7 @@ static alloc_t  g_alloc_tramp = nullptr;
 static free_t   g_free_tramp = nullptr;
 static bool     g_patched = false;
 static volatile LONG g_guarded = 0;
+static volatile LONG g_bad_cursor = 0, g_bad_free = 0;
 
 enum { SITES = 32 };
 struct Site { void* ra; void* up; uint32_t n[4]; };   // up: the caller of the pool's caller (the code creating it)
@@ -48,8 +49,60 @@ static void* up_of(uint8_t* ebp) {
 
 static void chain_once(uint8_t* ebp, void* up);
 
+struct PoolBounds {
+    uint32_t head, tail;
+};
+
+static bool read_pool_bounds(const uint32_t* pool, PoolBounds& bounds) {
+    return safe_read_u32(pool + 1, &bounds.head) && safe_read_u32(pool + 2, &bounds.tail) &&
+        bounds.head >= 0x10000 && bounds.tail > bounds.head && bounds.tail <= UINT32_MAX - 0x10 && !((bounds.tail - bounds.head) & 0xF);
+}
+
+static bool pool_node(PoolBounds bounds, uint32_t node) {
+    return node >= bounds.head && node <= bounds.tail && !((node - bounds.head) & 0xF);
+}
+
+static bool node_has_successor(PoolBounds bounds, uint32_t node) {
+    uint32_t next, previous;
+    return pool_node(bounds, node) && node < bounds.tail &&
+        safe_read_u32((const void*)(uintptr_t)node, &next) &&
+        pool_node(bounds, next) && next > node &&
+        safe_read_u32((const void*)(uintptr_t)(next + 4), &previous) && previous == node;
+}
+
+// The native allocator treats a zero cursor as a request to restart at the head.
+// A stale cursor into a live block must not be followed, even if it is in bounds.
+static bool prepare_pool_alloc(uint32_t* pool) {
+    PoolBounds bounds;
+    uint32_t cursor;
+    if (!read_pool_bounds(pool, bounds) || !safe_read_u32(pool, &cursor)) return false;
+    if (cursor && !node_has_successor(bounds, cursor)) {
+        *pool = 0;
+        if (InterlockedIncrement(&g_bad_cursor) == 1)
+            log_line("FX-012: restarted allocation search after an invalid PPP pool cursor");
+        cursor = 0;
+    }
+    return cursor || node_has_successor(bounds, bounds.head);
+}
+
+static bool pool_can_free(const uint32_t* pool, const void* payload) {
+    const uint32_t address = (uint32_t)(uintptr_t)payload;
+    if (address < 0x10) return false;
+    const uint32_t node = address - 0x10;
+    PoolBounds bounds;
+    uint32_t used, previous, next;
+    if (!read_pool_bounds(pool, bounds) || !node_has_successor(bounds, node) ||
+        !safe_read_u32((const void*)(uintptr_t)(node + 8), &used) || used != 1 ||
+        !safe_read_u32((const void*)(uintptr_t)(node + 4), &previous)) return false;
+    return node == bounds.head ? previous == 0 :
+        pool_node(bounds, previous) && previous < node &&
+        safe_read_u32((const void*)(uintptr_t)previous, &next) && next == node;
+}
+
 // cdecl(pool, size) -> block or 0, plain RET (0x72C459 / 0x72C46E).
 static void* __cdecl h_alloc(void* pool, int size) {
+    if (row_FX012.on && !g_disabled && !prepare_pool_alloc(static_cast<uint32_t*>(pool)))
+        return nullptr;
     void* p = g_alloc_tramp(pool, size);
     int k = pacing_kind() & 3;
     void* up = up_of(g_alloc_ebp);
@@ -70,6 +123,11 @@ static void* __cdecl h_alloc(void* pool, int size) {
 
 // cdecl(pool, block), plain RET (0x72C556).
 static void __cdecl h_free(void* pool, void* p) {
+    if (row_FX012.on && !g_disabled && !pool_can_free(static_cast<uint32_t*>(pool), p)) {
+        if (InterlockedIncrement(&g_bad_free) == 1)
+            log_line("FX-012: ignored a PPP free of an inactive or detached block");
+        return;
+    }
     count(g_fsite, _ReturnAddress(), up_of(g_free_ebp), pacing_kind() & 3);
     g_net--;
     g_free_tramp(pool, p);
