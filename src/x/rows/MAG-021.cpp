@@ -57,6 +57,9 @@ static const uint16_t STUBS[] = {
     0x05C, 0x078, 0x3E4, 0x404,           // 0x82B010/080/380/2A0 actor setters
     0x3FC, 0x868,                         // 0x796150/070 position / chr+0x34
     0x590, 0x594,                         // 0x831390/3C0 sub-object frame
+    // Lighting lives in an EXE table, outside the DLL snapshot. Replayed callbacks must not
+    // allocate, write or free it after the logic tick has set up or torn down the lights.
+    0x640, 0x644, 0x648,                  // 0x831950 / 0x8319B0 / 0x831A30
     0x370, 0x624, 0x660,                  // 0x7FFE10/D20/C60 SE command post
     0x4C8,  // 0x875FB0 counter ++
     0xB24,  // 0x711F20 PPP kill (frees EXE pool children)
