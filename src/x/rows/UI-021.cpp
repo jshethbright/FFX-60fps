@@ -15,7 +15,11 @@ static bool     g_patched = false;
 static volatile LONG g_held = 0;
 
 // void(void), plain RET (0x65B6F2).
+static volatile DWORD g_title_ms = 0;
+bool ui021_title_seen() { return g_title_ms != 0; }   // the title screen has been up at least once this session
+
 static void __cdecl h_water() {
+    g_title_ms = GetTickCount() | 1;
     if (g_disabled || !row_UI021.on || rate_mult() <= 1 || pacing_kind() != INV_BUILD) {
         g_tramp();
         return;

@@ -806,6 +806,15 @@ static LONG g_ip_rej = 0, g_ip_heads = 0, g_ip_packed = 0;
 // back at the next (U 28/11/2026: back-and-forth at 30 Hz, gone with it off).
 static int  g_ip_bigrel = 0; static int g_ip_live = 0;
 
+// FX-010-INTERP-DIAG: per invocation, why particles were not blended. A frame that
+// blends far fewer particles than the one before draws them at tick k (ahead), the next blends again (behind): the
+// forward-then-back jump (U 28/11/2026: title opening, every few seconds).
+static LONG g_jr[5];                              // 0 no snapshot/len, 1 tick history mismatch, 2 new life/changed, 3 not steady, 4 blended
+static int g_jr_calls = 0;
+// U 28/11/2026: title opening particles jumped ahead for a frame only with several of slots 0-7 blended at once (each
+// alone: fine). A program step nested inside another's paused draw blended, then its restore put back - and cleared -
+// the outer program's list too, so the outer kept blended words. The list is now a stack: each call restores its own.
+static LONG g_ip_nested = 0;
 // Battle programs using the native bolt operators regenerate some render state on each tick.
 // Blending words +0xE0 through +0x10C in these programs produced full-screen flashes on
 // intermediate passes. Hold that range across their groups and still blend the other words.
@@ -915,10 +924,15 @@ static bool draw_trail_head(uint8_t* part, const PSnap& s, uint32_t points, uint
 }
 
 
-static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_prog: not a field slot (battle, MAG-006)
-    g_ex_nw = 0;
+static int ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_prog: not a field slot (battle, MAG-006)
+    const int base = g_ex_nw;
+    if (base && g_ip_diag) {
+        LONG n = InterlockedIncrement(&g_ip_nested);
+        if (n <= 20 || n % 1000 == 0) log_line("FX-010-INTERP: nested blend #%ld (program %d inside another's draw, %d words pending)", n, prog_index(prog), base);
+    }
+    if (g_ip_diag) ++g_jr_calls;
     int pi = prog_index(prog);
-    if (!any_prog && (pi < g_ex_lo || pi > g_ex_hi)) return;
+    if (!any_prog && (pi < g_ex_lo || pi > g_ex_hi)) return base;
     const bool hold_bolt_words = any_prog && has_lightning_bolts(prog);
     const uint8_t* last_def = nullptr;
     ParticleTrail trail{};
@@ -927,12 +941,13 @@ static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_p
             uint32_t hlen = (uint32_t)*(int*)(def + 0x20) & ~3u;
             if (hlen > len) hlen = len;
             PSnap* e = psnap_find(part, false);
-            if (!e || e->len != len || e->ncur != g_fx_n || e->nprev != g_fx_n - 1) return;
+            if (!e || e->len != len) { if (g_ip_diag) ++g_jr[0]; return; }
+            if (e->ncur != g_fx_n || e->nprev != g_fx_n - 1) { if (g_ip_diag) ++g_jr[1]; return; }
             int32_t ac = *(int32_t*)(e->cur + 0xC), ap = *(int32_t*)(e->prev + 0xC);
-            if (ac <= ap || *(int32_t*)(part + 0xC) != ac) return;     // new life, restart, or changed since
+            if (ac <= ap || *(int32_t*)(part + 0xC) != ac) { if (g_ip_diag) ++g_jr[2]; return; }     // new life, restart, or changed since
             // Steady motion only: the same particle over three ticks (U 28/11/2026: trails flickered - a trail's
             // history ring overwrites its oldest point with the newest, and the blend drew that point mid-way).
-            if (e->nprev2 != g_fx_n - 2 || *(int32_t*)(e->prev + 0xC) <= *(int32_t*)(e->prev2 + 0xC)) return;
+            if (e->nprev2 != g_fx_n - 2 || *(int32_t*)(e->prev + 0xC) <= *(int32_t*)(e->prev2 + 0xC)) { if (g_ip_diag) ++g_jr[3]; return; }
             DefRate* drate = def_rate(def, false);
             if (def != last_def) {
                 last_def = def;
@@ -1054,16 +1069,133 @@ static void ip_apply(uint8_t* prog, float t, bool any_prog = false) {   // any_p
                 *(float*)(part + o) = x;
                 any = true;
             }
-            if (any) InterlockedIncrement(&g_ip_parts);
+            if (any) { InterlockedIncrement(&g_ip_parts); if (g_ip_diag) ++g_jr[4]; }
         });
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    g_ip_words += g_ex_nw;
+    g_ip_words += g_ex_nw - base;
+    return base;
 }
 
-static void ex_restore() {
-    __try { for (int i = 0; i < g_ex_nw; i++) *(uint32_t*)(g_ex_rec[i] + g_ex_off[i]) = g_ex_val[i]; }
+static void ex_restore(int base = 0) {               // puts back the words saved since base (newest first)
+    if (base < 0 || base > g_ex_nw) base = 0;
+    __try { for (int i = g_ex_nw - 1; i >= base; i--) *(uint32_t*)(g_ex_rec[i] + g_ex_off[i]) = g_ex_val[i]; }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
-    g_ex_nw = 0;
+    g_ex_nw = base;
+}
+
+// DIAG-FX010-DRIFT (logs with logging=1): on render-only paused steps, header words of a particle that differ from its
+// last tick snapshot (changed between ticks, not by the blend: scanned before it). Aggregated per (program, offset) as
+// frames-with-drift; rare entries are what a once-every-few-seconds jump would be (U 28/11/2026: title opening).
+struct Drift { int prog; uint32_t off; LONG frames; uint32_t last; uint32_t cur, live; };
+enum { NDRIFT = 256 };
+static Drift g_drift[NDRIFT]; static int g_ndrift = 0; static LONG g_drift_frames = 0, g_drift_inv = -1;
+static void drift_scan(uint8_t* prog) {
+    int pi = prog_index(prog);
+    if (pi < 0 || pi > 15) return;
+    __try {
+        for_particles(prog, [&](uint8_t* part, uint32_t len, uint8_t* def) {
+            PSnap* e = psnap_find(part, false);
+            if (!e || e->len != len || e->ncur != g_fx_n) return;
+            uint32_t hlen = (uint32_t)*(int*)(def + 0x20) & ~3u;
+            if (hlen > len) hlen = len;
+            for (uint32_t o = 0x10; o < hlen; o += 4) {
+                uint32_t c = *(uint32_t*)(e->cur + o), l = *(uint32_t*)(part + o);
+                if (c == l) continue;
+                int k = 0;
+                while (k < g_ndrift && !(g_drift[k].prog == pi && g_drift[k].off == o)) k++;
+                if (k == g_ndrift) { if (g_ndrift == NDRIFT) continue; g_drift[k] = { pi, o, 0, 0xFFFFFFFFu, 0, 0 }; g_ndrift++; }
+                if (g_drift[k].last != g_inv_stamp) { g_drift[k].last = g_inv_stamp; g_drift[k].frames++; g_drift[k].cur = c; g_drift[k].live = l; }
+            }
+        });
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// FX-010-INTERP-REVERT (default 0; live "revert=0|1"): before a render-only paused draw, header words of a particle
+// (same life as its tick snapshot) that changed since the tick are set back to the tick's value, then the blend runs,
+// and after the draw everything goes back (one restore stack). D 28/11/2026 DIAG-FX010-DRIFT: title opening programs
+// 7-9 had words set 0 -> 1.0 (+0x4C/+0x8C/+0x9C) or cleared between ticks every 1-2 s; those frames drew a state no
+// tick had (U: particles teleported forward and back every few seconds).
+static int g_revert = 0; static LONG g_revert_words = 0;
+static void drift_revert(uint8_t* prog) {
+    if (!g_revert) return;
+    __try {
+        for_particles(prog, [&](uint8_t* part, uint32_t len, uint8_t* def) {
+            PSnap* e = psnap_find(part, false);
+            if (!e || e->len != len || e->ncur != g_fx_n) return;
+            if (*(int32_t*)(part + 0xC) != *(int32_t*)(e->cur + 0xC)) return;     // new life or restart: leave it
+            uint32_t hlen = (uint32_t)*(int*)(def + 0x20) & ~3u;
+            if (hlen > len) hlen = len;
+            for (uint32_t o = 0x10; o < hlen && g_ex_nw < EX_MAXW; o += 4) {
+                uint32_t c = *(uint32_t*)(e->cur + o), l = *(uint32_t*)(part + o);
+                if (c == l) continue;
+                g_ex_rec[g_ex_nw] = part; g_ex_off[g_ex_nw] = o; g_ex_val[g_ex_nw] = l; g_ex_nw++;
+                *(uint32_t*)(part + o) = c;
+                g_revert_words++;
+            }
+        });
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// DIAG-FX010-SPIKE: drawn values of position-like words of programs 0-15, per particle per frame; a value that jumps
+// one way and comes back the next frame (forward-then-back) is logged with the frames' kind/pass and whether the
+// particle was blended (U 28/11/2026: title opening jumps every few seconds).
+struct Spk { uint8_t* p; uint32_t fr[3]; float v[3][5]; uint8_t kind[3], pass[3], bl[3]; int32_t age[3]; };
+enum { NSPK = 4096 };
+static Spk* g_spk = nullptr; static uint8_t* g_spk_blended_part = nullptr;
+static const uint32_t SPK_OFF[5] = { 0x40, 0x44, 0x48, 0x80, 0x84 };
+static void spike_note(uint8_t* prog, uint8_t* only_blended) {
+    int pi = prog_index(prog);
+    if (pi < 0 || pi > 31) return;
+    if (!g_spk) {
+        g_spk = (Spk*)calloc(NSPK, sizeof(Spk));
+        if (!g_spk) return;
+    }
+    static int lines = 0;
+    (void)only_blended;
+    __try {
+        for_particles(prog, [&](uint8_t* part, uint32_t len, uint8_t* def) {
+            (void)def;
+            if (len < 0x88) return;
+            uint32_t h = (uint32_t)(((uintptr_t)part >> 4) * 2654435761u) % NSPK;
+            Spk* e = &g_spk[h];
+            if (e->p != part) { memset(e, 0, sizeof(*e)); e->p = part; }
+            if (e->fr[2] == g_inv_stamp) return;                 // already noted this frame
+            memmove(&e->fr[0], &e->fr[1], 2 * sizeof(uint32_t));
+            memmove(&e->v[0], &e->v[1], 2 * sizeof(e->v[0]));
+            memmove(&e->kind[0], &e->kind[1], 2); memmove(&e->pass[0], &e->pass[1], 2); memmove(&e->bl[0], &e->bl[1], 2);
+            memmove(&e->age[0], &e->age[1], 2 * sizeof(int32_t));
+            e->fr[2] = g_inv_stamp;
+            for (int w = 0; w < 5; w++) e->v[2][w] = *(float*)(part + SPK_OFF[w]);
+            e->kind[2] = (uint8_t)pacing_kind(); e->pass[2] = (uint8_t)pacing_pass();
+            PSnap* ps = psnap_find(part, false);
+            e->bl[2] = (uint8_t)(ps && ps->ncur == g_fx_n && *(int32_t*)(part + 0xC) == *(int32_t*)(ps->cur + 0xC) &&
+                                 memcmp(part + 0x40, ps->cur + 0x40, 0x48) != 0);   // drawn state differs from the tick: blended
+            e->age[2] = *(int32_t*)(part + 0xC);
+            if (e->fr[0] + 2 != e->fr[2] || e->fr[1] + 1 != e->fr[2]) return;
+            if (e->age[0] > e->age[1] || e->age[1] > e->age[2]) return;    // restart in between
+            for (int w = 0; w < 5; w++) {
+                float a = e->v[0][w], b = e->v[1][w], c = e->v[2][w];
+                if (!floatish(a) || !floatish(b) || !floatish(c)) continue;
+                float ab = b - a, bc = c - b, ac = fabsf(c - a) * 0.5f;
+                float m = ac > 1e-3f ? ac : 1e-3f;
+                if ((ab > 0) != (bc > 0) && fabsf(ab) > 4 * m && fabsf(bc) > 4 * m && fabsf(b - (a + c) * 0.5f) > 1.0f && lines < 300) {
+                    lines++;
+                    log_line("DIAG-FX010-SPIKE: program %d part %p +0x%X: %.3f -> %.3f -> %.3f; frames kind/pass/blended %d/%d/%d, %d/%d/%d, %d/%d/%d; age %d %d %d; fx_n %ld",
+                             pi, part, SPK_OFF[w], a, b, c, e->kind[0], e->pass[0], e->bl[0], e->kind[1], e->pass[1], e->bl[1],
+                             e->kind[2], e->pass[2], e->bl[2], e->age[0], e->age[1], e->age[2], g_fx_n);
+                    break;
+                }
+            }
+        });
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void drift_report() {
+    if (++g_drift_frames % 1200) return;
+    for (int k = 0; k < g_ndrift; k++)
+        if (g_drift[k].frames)
+            log_line("DIAG-FX010-DRIFT: program %d +0x%X changed between ticks on %ld of 1200 frames (last: tick %08X, drawn %08X)",
+                     g_drift[k].prog, g_drift[k].off, g_drift[k].frames, g_drift[k].cur, g_drift[k].live);
+    for (int k = 0; k < g_ndrift; k++) g_drift[k].frames = 0;
 }
 
 static int g_field_depth = 0;                    // > 0 inside a field step: MAG-006's blending stays out
@@ -1090,6 +1222,11 @@ static bool has_screen_filter(const void* prog) {
     return false;
 }
 
+static bool field_interp_enabled() {
+    // Hold native particle stepping through the boot opening if the title hook is available.
+    return g_interp && (!row_UI021.on || ui021_title_seen());
+}
+
 static int __cdecl h_fp_step_inner(void* prog, uint32_t flags) {
     if (row_FX010.on && !g_disabled && pacing_kind() == INV_BUILD && prog_selected(prog)) {
         if (*(int32_t*)((uint8_t*)prog + 8) == 0 && *(int32_t*)((uint8_t*)prog + 0xC) == 0) {
@@ -1104,15 +1241,20 @@ static int __cdecl h_fp_step_inner(void* prog, uint32_t flags) {
         if (g_diag_submit) diag_step_begin(2);
         if (g_diag_writes) { wr_snapshot((uint8_t*)prog); g_ph_active = 1; }
         if (g_rollback) rb_save((uint8_t*)prog);
-        if (g_extrap && !g_interp && g_psnap) ex_apply((uint8_t*)prog);
-        if (g_interp && g_psnap && pacing_active()) {         // this pass's point between tick k-1 and tick k
+        const int ex_base = g_ex_nw;
+        if (g_ip_diag && g_psnap) drift_scan((uint8_t*)prog);
+        const bool interp = field_interp_enabled();
+        if (g_extrap && !interp && g_psnap) ex_apply((uint8_t*)prog);
+        if (interp && g_psnap && pacing_active()) {         // this pass's point between tick k-1 and tick k
             const float t = pacing_t();
+            drift_revert((uint8_t*)prog);                       // draw the tick's state (+ blend), not later changes
             if (t < 1.0f) ip_apply((uint8_t*)prog, t);
         }
+        if (g_ip_diag) spike_note((uint8_t*)prog, nullptr);
         g_kh_paused = g_keyhold ? 1 : 0;
         int r = ppp_step_paused(g_tramp, prog, flags);
         g_kh_paused = 0;
-        if (g_ex_nw) ex_restore();
+        if (g_ex_nw > ex_base) ex_restore(ex_base);
         g_ph_active = 0;
         if (g_diag_writes) wr_diff(2);
         if (g_rollback) rb_restore();
@@ -1144,7 +1286,7 @@ static int __cdecl h_fp_step_inner(void* prog, uint32_t flags) {
     }
     g_defer_prog = defer ? prog : nullptr;
     g_rs_prog = prog; g_rs_mode = 0;
-    bool interp = g_interp && g_psnap && row_FX010.on && !g_disabled && pacing_active() && pacing_kind() != INV_BUILD &&
+    bool interp = field_interp_enabled() && g_psnap && row_FX010.on && !g_disabled && pacing_active() && pacing_kind() != INV_BUILD &&
                   g_skip_render && *g_skip_render == 0 && prog_selected(prog) && !has_screen_filter(prog);
     if (interp) *g_skip_render = 1;                          // advance without drawing (engine backlog mode)
     int r = g_tramp(prog, flags);
@@ -1158,11 +1300,12 @@ static int __cdecl h_fp_step_inner(void* prog, uint32_t flags) {
     if (g_diag_submit) diag_step_end(prog, 1);              // under INTERP: submits here leaked past skip-render
     if (interp && !r) {                                      // draw once, paused, at pass 0's point (1/N of a tick)
         if (g_diag_submit) diag_step_begin(2);
-        ip_apply((uint8_t*)prog, pacing_t());
+        const int ex_base = ip_apply((uint8_t*)prog, pacing_t());
+        if (g_ip_diag) spike_note((uint8_t*)prog, nullptr);
         g_kh_paused = g_keyhold ? 1 : 0;
         ppp_step_paused(g_tramp, prog, flags);
         g_kh_paused = 0;
-        if (g_ex_nw) ex_restore();
+        if (g_ex_nw > ex_base) ex_restore(ex_base);
         InterlockedIncrement(&g_ip_redraws);
         if (g_diag_submit) diag_step_end(prog, 2);
     }
@@ -1192,18 +1335,19 @@ int fx010_interp_logic(int (__cdecl* tramp)(void*, uint32_t), void* prog, uint32
     if (r) return r;                                     // ended
     ex_snapshot((uint8_t*)prog);
     if (sr) {
-        ip_apply((uint8_t*)prog, pacing_t(), true);
+        const int ex_base = ip_apply((uint8_t*)prog, pacing_t(), true);
         ppp_step_paused(tramp, prog, flags);
-        if (g_ex_nw) ex_restore();
+        if (g_ex_nw > ex_base) ex_restore(ex_base);
         InterlockedIncrement(&g_bt_logic);
     }
     return r;
 }
 int fx010_interp_paused(int (__cdecl* tramp)(void*, uint32_t), void* prog, uint32_t flags) {
     float t = pacing_t();
+    const int ex_base = g_ex_nw;
     if (t < 1.0f) ip_apply((uint8_t*)prog, t, true);
     int r = ppp_step_paused(tramp, prog, flags);
-    if (g_ex_nw) ex_restore();
+    if (g_ex_nw > ex_base) ex_restore(ex_base);
     InterlockedIncrement(&g_bt_paused);
     return r;
 }
@@ -1407,6 +1551,7 @@ static bool install() {
     g_ex_unit = config_row("FX-010-EXTRAP-UNIT", 1);
     g_ex_bigrel = config_row("FX-010-EXTRAP-BIGREL", 1);
     g_interp = config_row("FX-010-INTERP", 1);
+    g_revert = config_row("FX-010-INTERP-REVERT", 0);   // U 28/11/2026: did not remove the title jumps
     g_ip_diag = config_row("FX-010-INTERP-DIAG", 0);
     g_ip_bigrel = config_row("FX-010-INTERP-BIGREL", 0);
     g_ip_live = config_row("FX-010-INTERP-LIVE", 0);
@@ -1904,6 +2049,7 @@ static void live_poll() {
     while (fgets(line, sizeof(line), f)) {
         int v, lo, hi;
         if (sscanf_s(line, "interp=%d", &v) == 1) g_interp = v ? 1 : 0;
+        else if (sscanf_s(line, "revert=%d", &v) == 1) g_revert = v ? 1 : 0;
         else if (strncmp(line, "progs=", 6) == 0) {
             if (sscanf_s(line + 6, "%d-%d", &lo, &hi) == 2) { g_ex_lo = lo; g_ex_hi = hi; }
             else if (sscanf_s(line + 6, "%d", &lo) == 1) { g_ex_lo = g_ex_hi = lo; }
@@ -1921,7 +2067,7 @@ static void live_poll() {
         }
     }
     fclose(f);
-    log_line("FX-010-INTERP-LIVE: interp=%d programs %d..%d", g_interp, g_ex_lo, g_ex_hi);
+    log_line("FX-010-INTERP-LIVE: interp=%d revert=%d programs %d..%d (reverted words so far %ld)", g_interp, g_revert, g_ex_lo, g_ex_hi, g_revert_words);
 }
 
 static void pre() {
@@ -2039,7 +2185,36 @@ static void pre() {
     }
 }
 
+static void jump_diag() {
+    static int lines = 0, last_pass = -1, last_kind = -1;
+    static LONG frames = 0, seq_breaks = 0, drops = 0;
+    const int kind = (int)pacing_kind(), pass = pacing_pass(), n = rate_mult();
+    frames++;
+    // Pass order: each frame should be the previous pass + 1 (mod N); a logic tick is pass 0.
+    if (last_pass >= 0 && pacing_active() && pass != (last_pass + 1) % n) {
+        seq_breaks++;
+        if (lines < 300) { lines++; log_line("DIAG-FX010-JUMP: pass order %d -> %d (kind %d -> %d, N %d) fx_n %ld", last_pass, pass, last_kind, kind, n, g_fx_n); }
+    }
+    // Blending dropped on a frame that should blend (not the last pass, which draws tick k itself).
+    const bool blends = pass < n - 1;
+    static LONG prev_blended = 0; static bool prev_blends = false;
+    if (blends && prev_blends && prev_blended >= 8 && g_jr[4] * 2 < prev_blended) {
+        drops++;
+        if (lines < 300) { lines++;
+            log_line("DIAG-FX010-JUMP: drop kind %d pass %d/%d fx_n %ld: blended %ld (prev %ld); skipped nosnap %ld history %ld newlife %ld unsteady %ld; calls %d",
+                     kind, pass, n, g_fx_n, g_jr[4], prev_blended, g_jr[0], g_jr[1], g_jr[2], g_jr[3], g_jr_calls); }
+    }
+    if (blends) { prev_blended = g_jr[4]; prev_blends = true; } else prev_blends = false;
+    if (frames % 1200 == 0) log_line("DIAG-FX010-JUMP: %ld frames, %ld pass-order breaks, %ld blend drops", frames, seq_breaks, drops);
+    last_pass = pass; last_kind = kind;
+    memset(g_jr, 0, sizeof(g_jr)); g_jr_calls = 0;
+}
+
 static void post() {
+    if (g_ip_diag) {
+        jump_diag();
+        drift_report();
+    }
     static LONG reported = 0;
     if (!reported && g_paused_calls > 0) {
         reported = 1;

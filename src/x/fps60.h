@@ -197,6 +197,7 @@ void vsync_set_present_cb(void (*cb)(void*));      // rows/VSYNC.cpp: callback b
 bool vsync_hook_for_diag();                      // rows/VSYNC.cpp: Present hooked (pass-through while VSYNC is off)
 void vsync_present_stats(double* ms, uint32_t* n, uint32_t* synced, unsigned* flags, unsigned long* tid);  // and reset
 extern Row row_UI013;                            // rows/UI-013.cpp (distortion grid wave step 1/N per invocation)
+bool ui021_title_seen();                      // UI-021: the title screen has been up this session
 extern Row row_UI021;                            // rows/UI-021.cpp (title water flipbook steps once per logic tick)
 extern Row row_UISPH001;                        // rows/UI-SPH-001.cpp (Sphere Grid update per logic tick)
 extern Row row_UI020;                           // rows/UI-020.cpp (save/load list held repeat per logic tick)
