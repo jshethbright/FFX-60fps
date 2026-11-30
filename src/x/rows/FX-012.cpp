@@ -5,7 +5,8 @@
 // walks the table (FUN_00716c40 0x716C8E) and reads [0x10]. Crash D 25/10/2026 00:28/00:36/00:39, 150-240 fps,
 // magic_0385 (record dumped: FFFFF000, count 0xC, table 0). Guard: a step of a marked record returns 1 (ended), so the
 // DLL kills (+0xB24 0x711F20 frees only non-null children) and unlinks it; the effect loses that emitter. The step's
-// entry is MAG-006's hook, so MAG-006's detour asks fx012_failed() first.
+// entry is MAG-006's hook, which also checks for an already released table. PPP kill clears the table
+// while retaining the group count and does not set the failed-init marker.
 // Diagnostic: allocations and frees in the pool per caller and invocation kind, failures, and the net count, every
 // ~10 s, to find what fills the pool at high frame rates.
 // Details: docs/fps60/rows/FX-012.md
@@ -111,12 +112,19 @@ __declspec(naked) static void h_alloc_entry() { __asm { mov g_alloc_ebp, ebp
 __declspec(naked) static void h_free_entry() { __asm { mov g_free_ebp, ebp
                                                         jmp h_free } }
 
-bool fx012_failed(void* prog) {
-    uint32_t mark = 0;
-    if (!row_FX012.on || g_disabled || !safe_read_u32(prog, &mark) || mark != 0xFFFFF000u) return false;
+bool fx012_cannot_step(const void* prog) {
+    if (!row_FX012.on || g_disabled) return false;
+    const auto* record = static_cast<const uint8_t*>(prog);
+    uint32_t mark = 0, count = 0, table = 0;
+    const bool failed = safe_read_u32(record, &mark) && mark == 0xFFFFF000u;
+    // A positive group count without a table can reach the second group as pointer 0x10.
+    // Zero-group programs can legally have a null table.
+    const bool missing_table = !failed && safe_read_u32(record + 0x18, &count) &&
+        (int32_t)count > 0 && safe_read_u32(record + 0x3C, &table) && table == 0;
+    if (!failed && !missing_table) return false;
     if (InterlockedIncrement(&g_guarded) == 1)
-        log_line("FX-012: step of a program whose init failed (pool full) answered 'ended' (rec %p, inv kind %d)", prog,
-                 pacing_kind());
+        log_line("FX-012: ended PPP program %p (%s, inv kind %d)", prog,
+                 failed ? "failed init" : "missing group table", pacing_kind());
     return true;
 }
 
@@ -164,7 +172,7 @@ static void post() {
                  g_fail[2], g_fail[3]);
         memset(g_fail, 0, sizeof(g_fail));
     }
-    log_line("FX-012: PPP pool blocks live %ld (max %ld); main pool full -> second pool %u; failed-init steps guarded %ld", g_net,
+    log_line("FX-012: PPP pool blocks live %ld (max %ld); main pool full -> second pool %u; invalid steps guarded %ld", g_net,
              g_net_max, g_overflow, (long)g_guarded);
     g_overflow = 0;
     g_net_max = g_net;
@@ -172,6 +180,6 @@ static void post() {
 
 Row row_FX012 = {
     "FX-012",
-    "PPP pool full: a program whose init failed is ended instead of stepped (crash 0x716C8E); pool use logged",
+    "End particle programs with failed init or a missing group table (crash 0x716C8E); log pool use",
     1, install, pre, post, 0
 };

@@ -179,7 +179,7 @@ extern Row row_FX013;                            // rows/FX-013.cpp (bigger draw
 extern Row row_FX014;                            // rows/FX-014.cpp (effect time counter rolled back on render-only invocations)
 int  draw_packet_cap();                          // FX-013: draw packets per pool now (0x156 stock)
 extern Row row_FX012;                            // rows/FX-012.cpp (PPP pool full: failed-init program ended, pool use logged)
-bool fx012_failed(void* prog);                   // FX-012: a program whose init failed; MAG-006's step detour returns 1
+bool fx012_cannot_step(const void* prog);        // FX-012: failed init or missing group table
 extern Row row_FX011;                            // rows/FX-011.cpp (draw packet pools full: drop the sprite, no crash)
 extern Row row_DIAGFRAMETIME;                    // rows/DIAG-FRAMETIME.cpp (frame time histogram, VRR check)
 extern Row row_DIAGLOADHITCH;                    // rows/DIAG-LOADHITCH.cpp (slow frames: game work vs file I/O)

@@ -1333,6 +1333,7 @@ int fx010_interp_logic(int (__cdecl* tramp)(void*, uint32_t), void* prog, uint32
     int r = tramp(prog, flags);
     if (sr) *g_skip_render = 0;
     if (r) return r;                                     // ended
+    if (fx012_cannot_step(prog)) return 1;                // the native step may have released the table
     ex_snapshot((uint8_t*)prog);
     if (sr) {
         const int ex_base = ip_apply((uint8_t*)prog, pacing_t(), true);

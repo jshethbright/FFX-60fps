@@ -66,7 +66,7 @@ static volatile LONG* g_watch_counts = nullptr;
 void mag006_watch_caller(uint8_t* ret, volatile LONG* counts) { g_watch_counts = counts; g_watch_ret = ret; }
 
 static int __cdecl h_ppp_step(void* prog, uint32_t flags) {
-    if (fx012_failed(prog)) return 1;            // FX-012: init failed (pool full), ended instead of stepped
+    if (fx012_cannot_step(prog)) return 1;        // Return the native completion result so the caller can unlink it.
     if (g_watch_ret && (uint8_t*)_ReturnAddress() == g_watch_ret) InterlockedIncrement(&g_watch_counts[pacing_kind() & 3]);
     if (row_MAG006.on && !g_disabled && pacing_kind() == INV_BUILD) {
         uint8_t* ret = (uint8_t*)_ReturnAddress();
